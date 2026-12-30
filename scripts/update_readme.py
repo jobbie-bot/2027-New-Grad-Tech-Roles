@@ -49,7 +49,10 @@ PUBLIC_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 TIMEOUT_SECONDS = 30
 # Bump whenever the filter or the rendered layout changes, so the next run
 # re-renders even if the feed's ETag has not moved.
-RENDER_VERSION = "1"
+RENDER_VERSION = "2"
+# GitHub truncates Markdown READMEs past 512 KiB (524,288 bytes). Keep README.md
+# comfortably below that ceiling so every table and the FAQ render natively.
+MAX_README_BYTES = 450_000
 
 # The feed lists live US 2027 new grad roles Jobbie can auto-apply to. Each
 # title lands in exactly one section, tech first.
@@ -340,15 +343,8 @@ def render_row(job: dict) -> str:
     role = escape_cell(job["title"])
     if salary:
         role += f" · {escape_cell(salary)}"
-    apply_cell = (
-        f'<a href="{job["_apply_url"]}"><picture>'
-        f'<source media="(prefers-color-scheme: dark)" srcset="{ASSET_URL}jobbie-mark-on-dark.png">'
-        f'<img src="{ASSET_URL}jobbie-mark.png" height="22" alt="Jobbie"></picture></a>'
-        f'&nbsp;<a href="{job["_apply_url"]}"><picture>'
-        f'<source media="(prefers-color-scheme: dark)" srcset="{ASSET_URL}apply-on-dark.svg">'
-        f'<img src="{ASSET_URL}apply.svg" height="26" alt="Apply"></picture></a>'
-    )
-    return "| {company} | {role} | {location} | {posted} | [Job listing]({link}) | {apply} |".format(
+    apply_cell = f'<a href="{job["_apply_url"]}"><img src="assets/apply-badge.svg" height="24" alt="Apply"></a>'
+    return "| {company} | {role} | {location} | {posted} | [Listing]({link}) | {apply} |".format(
         company=escape_cell(job["company"]),
         role=role,
         location=escape_cell(job.get("location", "")) or "—",
@@ -358,7 +354,7 @@ def render_row(job: dict) -> str:
     )
 
 
-def render(payload: dict, jobs: list[dict], feed_url: str) -> str:
+def _render_once(payload: dict, jobs: list[dict], feed_url: str, total_available: int) -> str:
     groups = {key: [] for key, *_ in SECTIONS}
     for job in jobs:
         groups[job["_category"]].append(job)
@@ -373,9 +369,16 @@ def render(payload: dict, jobs: list[dict], feed_url: str) -> str:
         body.append(SECTION_CTA.format(short=f"{short} " if short else "", url=cta_url(f"section_{key}")))
         body.append("\n" + TABLE_HEAD + "\n".join(render_row(job) for job in rows) + "\n\n")
 
+    if len(jobs) < total_available:
+        body.append(
+            f"> Showing the **{len(jobs)} newest** of **{total_available}** live 2027 new grad roles "
+            f"to stay within GitHub's 512 KB README rendering limit — browse all openings live on "
+            f"[Jobbie]({cta_url('overflow')}).\n\n"
+        )
+
     refreshed = payload.get("generated_at") or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     header = HEADER.format(
-        count=len(jobs),
+        count=total_available,
         toc="\n".join(toc),
         cta_logo=cta_url("logo"),
         cta_hero=cta_url("hero_button"),
@@ -386,7 +389,7 @@ def render(payload: dict, jobs: list[dict], feed_url: str) -> str:
     )
     footer = FOOTER.format(
         refreshed=refreshed,
-        count=len(jobs),
+        count=total_available,
         url=feed_url,
         repo=REPO_URL,
         internships_repo=INTERNSHIPS_REPO_URL,
@@ -395,6 +398,26 @@ def render(payload: dict, jobs: list[dict], feed_url: str) -> str:
         cta_powered=cta_url("powered_by"),
     )
     return header + "".join(body) + footer
+
+
+def render(payload: dict, jobs: list[dict], feed_url: str, max_bytes: int = MAX_README_BYTES) -> str:
+    """Render README.md, staying strictly under GitHub's 512 KiB rendering cap."""
+    total = len(jobs)
+    text = _render_once(payload, jobs, feed_url, total)
+    if len(text.encode("utf-8")) <= max_bytes or not jobs:
+        return text
+    # Binary-search the largest newest prefix that fits within max_bytes.
+    lo, hi = 1, len(jobs)
+    best = _render_once(payload, jobs[:1], feed_url, total)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = _render_once(payload, jobs[:mid], feed_url, total)
+        if len(cand.encode("utf-8")) <= max_bytes:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def read_text(path: str) -> str | None:

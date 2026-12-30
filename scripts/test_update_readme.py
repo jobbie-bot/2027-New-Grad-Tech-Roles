@@ -88,6 +88,25 @@ class UpdateReadmeTests(unittest.TestCase):
             self.assertEqual(ur.read_text(etag), f'{ur.RENDER_VERSION} "newtag"\n')
             self.assertIn("Example Compute", ur.read_text(readme) or "")
 
+    def test_large_feed_stays_under_github_512kb_limit(self) -> None:
+        jobs = [
+            {
+                "id": f"10000000-0000-4000-8000-{i:012d}",
+                "title": f"Software Engineer New Grad 2027 - Team {i}",
+                "company": f"Example Tech Corp {i}",
+                "location": "San Francisco, California, United States",
+                "posted_at": "2026-12-30T12:00:00Z",
+                "url": f"https://jobbie.bot/discover/example-{i}",
+                "apply_url": f"https://boards.greenhouse.io/example/jobs/{1000000 + i}",
+                "salary": "$140K – $180K/yr",
+            }
+            for i in range(2000)
+        ]
+        cleaned = ur.clean_jobs({"jobs": jobs})
+        out = ur.render({"generated_at": "2026-12-30T12:00:00Z"}, cleaned, ur.DEFAULT_URL)
+        self.assertLessEqual(len(out.encode("utf-8")), ur.MAX_README_BYTES)
+        self.assertIn("## FAQ", out)
+
 
 if __name__ == "__main__":
     unittest.main()
